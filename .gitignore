@@ -1,0 +1,25 @@
+# Compiled binaries & test executables
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Profiling & trace artifacts
+*.prof
+*.pprof
+trace.out
+coverage.html
+
+# Go workspace local overrides
+go.work
+go.work.sum
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
