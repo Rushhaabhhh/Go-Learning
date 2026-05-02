@@ -66,3 +66,46 @@ func (m *ShardedMap[V]) Len() int {
 	}
 	return total
 }
+
+// Singleflight suppresses duplicate concurrent work for the same key (preventing
+// cache stampedes / thundering herds on expensive DB or RPC lookups).
+type Singleflight[V any] struct {
+	mu    sync.Mutex
+	calls map[string]*flightCall[V]
+}
+
+type flightCall[V any] struct {
+	wg  sync.WaitGroup
+	val V
+	err error
+}
+
+func NewSingleflight[V any]() *Singleflight[V] {
+	return &Singleflight[V]{calls: make(map[string]*flightCall[V])}
+}
+
+// Do executes fn at most once for any concurrent callers sharing `key`.
+// All waiting callers receive the identical (val, err) plus shared=true if deduplicated.
+func (sf *Singleflight[V]) Do(key string, fn func() (V, error)) (val V, err error, shared bool) {
+	sf.mu.Lock()
+	if existing, ok := sf.calls[key]; ok {
+		sf.mu.Unlock()
+		existing.wg.Wait()
+		return existing.val, existing.err, true
+	}
+
+	c := &flightCall[V]{}
+	c.wg.Add(1)
+	sf.calls[key] = c
+	sf.mu.Unlock()
+
+	defer func() {
+		c.wg.Done()
+		sf.mu.Lock()
+		delete(sf.calls, key)
+		sf.mu.Unlock()
+	}()
+
+	c.val, c.err = fn()
+	return c.val, c.err, false
+}
