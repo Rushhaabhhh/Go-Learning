@@ -5,6 +5,7 @@ package concprimitives
 import (
 	"hash/fnv"
 	"sync"
+	"time"
 )
 
 // ShardedMap partitions keys across N independent RWMutex-guarded buckets to
@@ -108,4 +109,52 @@ func (sf *Singleflight[V]) Do(key string, fn func() (V, error)) (val V, err erro
 
 	c.val, c.err = fn()
 	return c.val, c.err, false
+}
+
+// TokenBucket is a thread-safe token-bucket rate limiter with an injectable clock
+// for deterministic, zero-sleep testing.
+type TokenBucket struct {
+	mu         sync.Mutex
+	ratePerSec float64
+	capacity   float64
+	tokens     float64
+	lastRefill time.Time
+	now        func() time.Time
+}
+
+func NewTokenBucket(ratePerSec, burst float64, clock func() time.Time) *TokenBucket {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &TokenBucket{
+		ratePerSec: ratePerSec,
+		capacity:   burst,
+		tokens:     burst,
+		lastRefill: clock(),
+		now:        clock,
+	}
+}
+
+func (tb *TokenBucket) Allow() bool {
+	return tb.AllowN(1)
+}
+
+func (tb *TokenBucket) AllowN(n float64) bool {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	curr := tb.now()
+	elapsed := curr.Sub(tb.lastRefill).Seconds()
+	if elapsed > 0 {
+		tb.tokens += elapsed * tb.ratePerSec
+		if tb.tokens > tb.capacity {
+			tb.tokens = tb.capacity
+		}
+		tb.lastRefill = curr
+	}
+	if tb.tokens >= n {
+		tb.tokens -= n
+		return true
+	}
+	return false
 }
