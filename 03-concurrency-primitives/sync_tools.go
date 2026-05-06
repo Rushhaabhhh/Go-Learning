@@ -3,8 +3,10 @@
 package concprimitives
 
 import (
+	"bytes"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -157,4 +159,41 @@ func (tb *TokenBucket) AllowN(n float64) bool {
 		return true
 	}
 	return false
+}
+
+// BufferPool wraps sync.Pool for bytes.Buffer reuse while discarding oversized
+// buffers (> maxCap) so a single giant request cannot pin heap memory indefinitely.
+type BufferPool struct {
+	pool      sync.Pool
+	maxCap    int
+	reused    atomic.Int64
+	discarded atomic.Int64
+}
+
+func NewBufferPool(initialCap, maxCap int) *BufferPool {
+	bp := &BufferPool{maxCap: maxCap}
+	bp.pool.New = func() any {
+		return bytes.NewBuffer(make([]byte, 0, initialCap))
+	}
+	return bp
+}
+
+func (bp *BufferPool) Get() *bytes.Buffer {
+	buf := bp.pool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func (bp *BufferPool) Put(buf *bytes.Buffer) {
+	if buf.Cap() > bp.maxCap {
+		bp.discarded.Add(1)
+		return
+	}
+	buf.Reset()
+	bp.reused.Add(1)
+	bp.pool.Put(buf)
+}
+
+func (bp *BufferPool) Stats() (reused, discarded int64) {
+	return bp.reused.Load(), bp.discarded.Load()
 }
