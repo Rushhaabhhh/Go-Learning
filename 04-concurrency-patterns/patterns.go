@@ -126,3 +126,37 @@ func FanIn[T any](ctx context.Context, channels ...<-chan T) <-chan T {
 	}()
 	return out
 }
+
+// ErrGroup coordinates a group of goroutines working on subtasks of a common task,
+// cancelling the derived context on the very first non-nil error (std-only mirror of x/sync/errgroup).
+type ErrGroup struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	errOnce sync.Once
+	err     error
+}
+
+func NewErrGroup(parent context.Context) (*ErrGroup, context.Context) {
+	ctx, cancel := context.WithCancel(parent)
+	return &ErrGroup{ctx: ctx, cancel: cancel}, ctx
+}
+
+func (g *ErrGroup) Go(fn func(context.Context) error) {
+	g.wg.Add(1)
+	go func() {
+		defer g.wg.Done()
+		if err := fn(g.ctx); err != nil {
+			g.errOnce.Do(func() {
+				g.err = err
+				g.cancel()
+			})
+		}
+	}()
+}
+
+func (g *ErrGroup) Wait() error {
+	g.wg.Wait()
+	g.cancel()
+	return g.err
+}
