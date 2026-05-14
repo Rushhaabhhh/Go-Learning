@@ -160,3 +160,32 @@ func (g *ErrGroup) Wait() error {
 	g.cancel()
 	return g.err
 }
+
+// Semaphore bounds concurrent resource usage using a buffered token channel.
+type Semaphore struct {
+	tokens chan struct{}
+}
+
+func NewSemaphore(limit int) *Semaphore {
+	if limit <= 0 {
+		limit = 1
+	}
+	return &Semaphore{tokens: make(chan struct{}, limit)}
+}
+
+func (s *Semaphore) Acquire(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.tokens <- struct{}{}:
+		return nil
+	}
+}
+
+func (s *Semaphore) Release() {
+	select {
+	case <-s.tokens:
+	default:
+		panic("concpatterns: Semaphore.Release called without matching Acquire")
+	}
+}
