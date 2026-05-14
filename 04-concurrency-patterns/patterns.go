@@ -189,3 +189,88 @@ func (s *Semaphore) Release() {
 		panic("concpatterns: Semaphore.Release called without matching Acquire")
 	}
 }
+
+// PubSub is a thread-safe typed topic broker with non-blocking delivery so slow
+// subscribers never deadlock publishers.
+type PubSub[T any] struct {
+	mu     sync.RWMutex
+	closed bool
+	subs   map[string]map[chan T]struct{}
+}
+
+func NewPubSub[T any]() *PubSub[T] {
+	return &PubSub[T]{
+		subs: make(map[string]map[chan T]struct{}),
+	}
+}
+
+// Subscribe registers a buffered subscriber channel on `topic` and returns
+// the read-only channel along with an idempotent unsubscribe function.
+func (ps *PubSub[T]) Subscribe(topic string, bufSize int) (<-chan T, func()) {
+	if bufSize <= 0 {
+		bufSize = 1
+	}
+	ch := make(chan T, bufSize)
+
+	ps.mu.Lock()
+	if ps.closed {
+		close(ch)
+		ps.mu.Unlock()
+		return ch, func() {}
+	}
+	if ps.subs[topic] == nil {
+		ps.subs[topic] = make(map[chan T]struct{})
+	}
+	ps.subs[topic][ch] = struct{}{}
+	ps.mu.Unlock()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			ps.mu.Lock()
+			if topicSubs, ok := ps.subs[topic]; ok {
+				if _, exists := topicSubs[ch]; exists {
+					delete(topicSubs, ch)
+					close(ch)
+				}
+			}
+			ps.mu.Unlock()
+		})
+	}
+	return ch, unsub
+}
+
+// Publish sends msg to all current subscribers on `topic`. Returns the count of
+// subscribers that accepted the message without blocking.
+func (ps *PubSub[T]) Publish(topic string, msg T) int {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	if ps.closed {
+		return 0
+	}
+	delivered := 0
+	for ch := range ps.subs[topic] {
+		select {
+		case ch <- msg:
+			delivered++
+		default:
+			// Slow consumer dropped rather than stalling the broker
+		}
+	}
+	return delivered
+}
+
+func (ps *PubSub[T]) Close() {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.closed {
+		return
+	}
+	ps.closed = true
+	for topic, topicSubs := range ps.subs {
+		for ch := range topicSubs {
+			close(ch)
+		}
+		delete(ps.subs, topic)
+	}
+}
