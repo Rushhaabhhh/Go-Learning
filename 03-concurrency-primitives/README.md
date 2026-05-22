@@ -12,3 +12,7 @@ Zero-dependency implementations of core production synchronization primitives, a
 ```bash
 go test -race -v ./03-concurrency-primitives/...
 ```
+
+## Race verification
+
+Run go test -race -count=1 for tracks 03 and 04.
