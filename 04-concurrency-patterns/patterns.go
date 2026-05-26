@@ -8,6 +8,7 @@ import (
 	"sync"
 )
 
+// The pool owns the results channel and closes it after all workers exit.
 // WorkerPool processes items from `jobs` across `numWorkers` bounded goroutines,
 // returning a closed-on-completion results channel. Honors ctx cancellation cleanly.
 func WorkerPool[In, Out any](
