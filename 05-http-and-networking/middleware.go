@@ -5,8 +5,11 @@ package httpnet
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +32,23 @@ func Chain(h http.Handler, mws ...Middleware) http.Handler {
 		h = mws[i](h)
 	}
 	return h
+}
+
+// WithRequestID assigns a monotonic request ID (or preserves an incoming X-Request-ID)
+// and echoes it on the response header.
+func WithRequestID() Middleware {
+	var seq atomic.Uint64
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := r.Header.Get("X-Request-ID")
+			if id == "" {
+				id = fmt.Sprintf("req-%d", seq.Add(1))
+			}
+			w.Header().Set("X-Request-ID", id)
+			ctx := context.WithValue(r.Context(), requestIDKey, id)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 }
 
 // WithRecovery catches panics inside handlers, logs them via slog, and returns
@@ -78,8 +98,34 @@ func WithLogging(logger *slog.Logger) Middleware {
 					"path", r.URL.Path,
 					"status", rec.status,
 					"duration_ms", time.Since(start).Milliseconds(),
+					"request_id", RequestIDFromContext(r.Context()),
 				)
 			}
+		})
+	}
+}
+
+// WithRateLimit enforces a simple fixed-capacity request budget middleware for demonstrations.
+func WithRateLimit(maxRequests int) Middleware {
+	var mu sync.Mutex
+	remaining := maxRequests
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			allowed := remaining > 0
+			if allowed {
+				remaining--
+			}
+			mu.Unlock()
+
+			if !allowed {
+				w.Header().Set("Retry-After", "1")
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{
+					"error": "rate limit exceeded",
+				})
+				return
+			}
+			next.ServeHTTP(w, r)
 		})
 	}
 }
