@@ -1,6 +1,7 @@
 package httpnet
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 const maxJSONBodyBytes = 1 << 20 // 1 MiB body limit
@@ -115,4 +117,40 @@ func (api *TaskAPI) deleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// NewProductionServer constructs an *http.Server with explicit Slowloris & keep-alive timeouts.
+func NewProductionServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+// RunServer serves requests until the context ends and then drains active handlers.
+func RunServer(ctx context.Context, server *http.Server) error {
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.ListenAndServe() }()
+	select {
+	case err := <-stopped:
+		if err == http.ErrServerClosed {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		drain, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(drain); err != nil {
+			_ = server.Close()
+			return err
+		}
+		if err := <-stopped; err != http.ErrServerClosed {
+			return err
+		}
+		return nil
+	}
 }
