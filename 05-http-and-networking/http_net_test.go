@@ -1,13 +1,17 @@
 package httpnet
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTaskAPICrudMiddlewareAndPanicRecovery(t *testing.T) {
@@ -87,6 +91,41 @@ func TestRateLimitMiddleware(t *testing.T) {
 		}
 		if rec.Code != want {
 			t.Fatalf("request %d: status = %d, want %d", i, rec.Code, want)
+		}
+	}
+}
+
+func TestFramedTCPEchoServerOverLoopback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, err := StartFramedEchoServer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("tcp", srv.Addr(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	messages := [][]byte{
+		[]byte("frame-one"),
+		bytes.Repeat([]byte("go-tcp-"), 512),
+		[]byte("final-frame"),
+	}
+	for _, msg := range messages {
+		if err := WriteFrame(conn, msg); err != nil {
+			t.Fatalf("WriteFrame failed: %v", err)
+		}
+		got, err := ReadFrame(conn)
+		if err != nil {
+			t.Fatalf("ReadFrame failed: %v", err)
+		}
+		if !bytes.Equal(got, msg) {
+			t.Fatalf("echo mismatch: got %d bytes, want %d bytes", len(got), len(msg))
 		}
 	}
 }
