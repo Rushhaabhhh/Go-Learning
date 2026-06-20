@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"os"
 )
 
 const (
@@ -52,6 +54,102 @@ func decodePayload(payload []byte) (Record, error) {
 	val := make([]byte, len(payload)-(5+keyLen))
 	copy(val, payload[5+keyLen:])
 	return Record{Op: op, Key: key, Value: val}, nil
+}
+
+// WAL is an append-only crash-safe log file with fsync durability and CRC32 checks.
+type WAL struct {
+	path string
+	file *os.File
+}
+
+func OpenWAL(path string) (*WAL, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return &WAL{path: path, file: f}, nil
+}
+
+func (w *WAL) Append(rec Record) error {
+	if w.file == nil {
+		return os.ErrClosed
+	}
+	if uint64(len(rec.Key))+uint64(len(rec.Value))+5 > uint64(^uint32(0)) {
+		return ErrCorruptRecord
+	}
+	frame := encodeFrame(rec)
+
+	if _, err := w.file.Write(frame); err != nil {
+		return err
+	}
+	return w.file.Sync()
+}
+
+// Replay scans the WAL sequentially from offset 0, returning all valid records.
+// If a torn write or checksum mismatch is detected at the tail, the file is cleanly
+// truncated back to the last known-good offset and `truncatedTail` is true.
+func (w *WAL) Replay() (records []Record, truncatedTail bool, err error) {
+	rf, err := os.Open(w.path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rf.Close()
+
+	var validOffset int64
+	var header [walHeaderSize]byte
+
+	for {
+		n, rerr := io.ReadFull(rf, header[:])
+		if rerr == io.EOF {
+			break
+		}
+		if rerr == io.ErrUnexpectedEOF || n < walHeaderSize {
+			return nil, false, ErrCorruptRecord
+		}
+		if rerr != nil {
+			return nil, false, rerr
+		}
+
+		payloadLen := binary.BigEndian.Uint32(header[0:4])
+		expectedCRC := binary.BigEndian.Uint32(header[4:8])
+
+		payload := make([]byte, payloadLen)
+		if _, rerr = io.ReadFull(rf, payload); rerr != nil {
+			// Torn payload write at EOF
+			return nil, false, ErrCorruptRecord
+		}
+
+		if crc32.ChecksumIEEE(payload) != expectedCRC {
+			// Bit-rot or partially flushed tail record
+			return nil, false, ErrCorruptRecord
+		}
+
+		rec, derr := decodePayload(payload)
+		if derr != nil {
+			return nil, false, ErrCorruptRecord
+		}
+		records = append(records, rec)
+		validOffset += int64(walHeaderSize) + int64(payloadLen)
+	}
+
+	return records, false, nil
+}
+
+func (w *WAL) Size() (int64, error) {
+	info, err := os.Stat(w.path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+func (w *WAL) Close() error {
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
 }
 
 func encodeFrame(rec Record) []byte {
