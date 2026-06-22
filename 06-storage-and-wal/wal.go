@@ -95,16 +95,21 @@ func (w *WAL) Replay() (records []Record, truncatedTail bool, err error) {
 	}
 	defer rf.Close()
 
+	info, err := rf.Stat()
+	if err != nil {
+		return nil, false, err
+	}
 	var validOffset int64
 	var header [walHeaderSize]byte
 
 	for {
-		n, rerr := io.ReadFull(rf, header[:])
+		_, rerr := io.ReadFull(rf, header[:])
 		if rerr == io.EOF {
 			break
 		}
-		if rerr == io.ErrUnexpectedEOF || n < walHeaderSize {
-			return nil, false, ErrCorruptRecord
+		if rerr == io.ErrUnexpectedEOF {
+			truncatedTail = true
+			break
 		}
 		if rerr != nil {
 			return nil, false, rerr
@@ -113,26 +118,44 @@ func (w *WAL) Replay() (records []Record, truncatedTail bool, err error) {
 		payloadLen := binary.BigEndian.Uint32(header[0:4])
 		expectedCRC := binary.BigEndian.Uint32(header[4:8])
 
+		if int64(payloadLen) > info.Size()-validOffset-walHeaderSize {
+			truncatedTail = true
+			break
+		}
 		payload := make([]byte, payloadLen)
 		if _, rerr = io.ReadFull(rf, payload); rerr != nil {
-			// Torn payload write at EOF
-			return nil, false, ErrCorruptRecord
+			if rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
+				return nil, false, rerr
+			}
+			truncatedTail = true
+			break
 		}
 
 		if crc32.ChecksumIEEE(payload) != expectedCRC {
-			// Bit-rot or partially flushed tail record
-			return nil, false, ErrCorruptRecord
+			if validOffset+walHeaderSize+int64(payloadLen) < info.Size() {
+				return nil, false, ErrCorruptRecord
+			}
+			truncatedTail = true
+			break
 		}
 
 		rec, derr := decodePayload(payload)
 		if derr != nil {
-			return nil, false, ErrCorruptRecord
+			return nil, false, derr
 		}
 		records = append(records, rec)
 		validOffset += int64(walHeaderSize) + int64(payloadLen)
 	}
 
-	return records, false, nil
+	if truncatedTail {
+		if err := w.file.Truncate(validOffset); err != nil {
+			return nil, true, err
+		}
+		if err := w.file.Sync(); err != nil {
+			return nil, true, err
+		}
+	}
+	return records, truncatedTail, nil
 }
 
 func (w *WAL) Size() (int64, error) {
