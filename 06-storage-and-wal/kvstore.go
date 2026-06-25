@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -95,6 +98,59 @@ func (db *KVStore) ScanPrefix(prefix string) []string {
 		if strings.HasPrefix(k, prefix) {
 			keys = append(keys, k)
 		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// Compact writes a fresh minimal WAL containing only currently live keys to a temporary
+// file, fsyncs it, and atomically swaps it over the active WAL to reclaim disk space.
+func (db *KVStore) Compact() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	if db.wal.file == nil {
+		return os.ErrClosed
+	}
+	dir, err := os.Open(filepath.Dir(db.walPath))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+
+	file, err := os.CreateTemp(filepath.Dir(db.walPath), ".wal-compact-*")
+	if err != nil {
+		return err
+	}
+	tmp := &WAL{path: file.Name(), file: file}
+	defer func() {
+		if tmp != db.wal {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.path)
+		}
+	}()
+	keys := db.sortedKeys()
+	for _, key := range keys {
+		if err := tmp.Append(Record{Op: OpPut, Key: []byte(key), Value: db.index[key]}); err != nil {
+			return err
+		}
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.path, db.walPath); err != nil {
+		return err
+	}
+	previous := db.wal
+	tmp.path = db.walPath
+	db.wal = tmp
+	return errors.Join(dir.Sync(), previous.Close())
+}
+
+func (db *KVStore) sortedKeys() []string {
+	keys := make([]string, 0, len(db.index))
+	for key := range db.index {
+		keys = append(keys, key)
 	}
 	slices.Sort(keys)
 	return keys
