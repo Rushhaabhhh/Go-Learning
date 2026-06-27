@@ -84,3 +84,46 @@ func TestWALTornTailRecoveryOnSimulatedCrash(t *testing.T) {
 		t.Fatalf("expected k2=v2 intact after crash recovery, got (%q, %v)", v2, ok)
 	}
 }
+
+func TestKVStoreCompactionReclaimsOverwritesAndTombstones(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "compact.wal")
+
+	db, err := OpenKVStore(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Overwrite the same key 50 times and create/delete 20 temporary keys
+	payload := bytes.Repeat([]byte("A"), 200)
+	for i := 0; i < 50; i++ {
+		if err := db.Set("hot-key", payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		k := "temp-" + string(rune('a'+i))
+		_ = db.Set(k, payload)
+		_ = db.Delete(k)
+	}
+
+	sizeBefore, err := db.WALSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	sizeAfter, err := db.WALSize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sizeAfter >= sizeBefore/10 {
+		t.Fatalf("expected >90%% disk savings from compaction: before=%dB after=%dB", sizeBefore, sizeAfter)
+	}
+
+	got, ok := db.Get("hot-key")
+	if !ok || !bytes.Equal(got, payload) {
+		t.Fatalf("hot-key lost or corrupted after compaction")
+	}
+}
