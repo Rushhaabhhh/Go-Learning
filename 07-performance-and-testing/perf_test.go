@@ -78,3 +78,14 @@ func BenchmarkParseLogLineZeroAlloc(b *testing.B) {
 		benchSinkEntry = e
 	}
 }
+
+// FuzzParseLogLine verifies that arbitrary untrusted inputs never panic ParseLogLineZeroAlloc.
+func FuzzParseLogLine(f *testing.F) {
+	f.Add("INFO ts=1750000000 msg=ok")
+	f.Add("ERROR ts=-42 msg=hello world")
+	f.Add("")
+	f.Add("BAD ts=notanint msg=x")
+	f.Fuzz(func(_ *testing.T, line string) {
+		_, _ = ParseLogLineZeroAlloc(line)
+	})
+}
