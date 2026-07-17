@@ -124,3 +124,26 @@ func RetryWithJitter(
 	}
 	return lastErr
 }
+
+// Bulkhead isolates a downstream dependency by capping simultaneous executions
+// without queuing unbounded callers.
+type Bulkhead struct {
+	slots chan struct{}
+}
+
+func NewBulkhead(maxConcurrent int) *Bulkhead {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 1
+	}
+	return &Bulkhead{slots: make(chan struct{}, maxConcurrent)}
+}
+
+func (b *Bulkhead) Execute(fn func() error) error {
+	select {
+	case b.slots <- struct{}{}:
+		defer func() { <-b.slots }()
+		return fn()
+	default:
+		return ErrBulkheadFull
+	}
+}
