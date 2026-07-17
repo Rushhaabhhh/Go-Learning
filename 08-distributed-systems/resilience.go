@@ -1,7 +1,9 @@
 package distsys
 
 import (
+	"context"
 	"errors"
+	"math/rand/v2"
 	"sync"
 	"time"
 )
@@ -81,4 +83,44 @@ func (cb *CircuitBreaker) Execute(fn func() error) error {
 	cb.failures = 0
 	cb.state = StateClosed
 	return nil
+}
+
+// RetryWithJitter runs fn up to maxAttempts times with exponential backoff and
+// full jitter in [0, min(maxDelay, baseDelay * 2^attempt)], stopping immediately
+// if ctx is cancelled.
+func RetryWithJitter(
+	ctx context.Context,
+	maxAttempts int,
+	baseDelay, maxDelay time.Duration,
+	fn func(attempt int) error,
+) error {
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lastErr = fn(attempt)
+		if lastErr == nil {
+			return nil
+		}
+		if attempt == maxAttempts-1 {
+			break
+		}
+		ceiling := baseDelay << attempt
+		if ceiling <= 0 || ceiling > maxDelay {
+			ceiling = maxDelay
+		}
+		sleep := time.Duration(rand.Int64N(int64(ceiling) + 1))
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
 }
