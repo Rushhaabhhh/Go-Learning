@@ -1,8 +1,11 @@
 package distsys
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestConsistentHashRingBalanceAndMinimalRemapping(t *testing.T) {
@@ -43,4 +46,65 @@ func TestConsistentHashRingBalanceAndMinimalRemapping(t *testing.T) {
 	if moved < 500 || moved > 1050 {
 		t.Fatalf("expected ~25%% keys remapped (~750), got %d / %d", moved, totalKeys)
 	}
+}
+
+func TestCircuitBreakerRetryAndBulkhead(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	cb := NewCircuitBreaker(2, 10*time.Second, func() time.Time { return now })
+	downstreamErr := errors.New("upstream 503")
+
+	// 2 consecutive failures trip breaker Open
+	_ = cb.Execute(func() error { return downstreamErr })
+	_ = cb.Execute(func() error { return downstreamErr })
+	if cb.State() != StateOpen {
+		t.Fatalf("expected StateOpen, got %v", cb.State())
+	}
+	if err := cb.Execute(func() error { return nil }); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen, got %v", err)
+	}
+
+	// Advance clock past cooldown -> HalfOpen probe succeeds -> Closed
+	now = now.Add(11 * time.Second)
+	if cb.State() != StateHalfOpen {
+		t.Fatalf("expected StateHalfOpen after cooldown, got %v", cb.State())
+	}
+	if err := cb.Execute(func() error { return nil }); err != nil {
+		t.Fatalf("expected probe to succeed: %v", err)
+	}
+	if cb.State() != StateClosed {
+		t.Fatalf("expected StateClosed after successful probe, got %v", cb.State())
+	}
+
+	// RetryWithJitter succeeds on 3rd attempt
+	attempts := 0
+	err := RetryWithJitter(context.Background(), 4, time.Millisecond, 5*time.Millisecond, func(a int) error {
+		attempts++
+		if a < 2 {
+			return downstreamErr
+		}
+		return nil
+	})
+	if err != nil || attempts != 3 {
+		t.Fatalf("RetryWithJitter: err=%v attempts=%d, want nil & 3", err, attempts)
+	}
+
+	// Bulkhead rejects calls exceeding capacity
+	bh := NewBulkhead(1)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = bh.Execute(func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	if err := bh.Execute(func() error { return nil }); !errors.Is(err, ErrBulkheadFull) {
+		t.Fatalf("expected ErrBulkheadFull, got %v", err)
+	}
+	close(release)
+	<-done
 }
