@@ -108,3 +108,33 @@ func TestCircuitBreakerRetryAndBulkhead(t *testing.T) {
 	close(release)
 	<-done
 }
+
+func TestRaftQuorumElectionPartitionAndStaleLeaderStepDown(t *testing.T) {
+	cluster := NewRaftCluster("n1", "n2", "n3", "n4", "n5")
+
+	// 1. Healthy cluster elects n1 in term 1 with 5/5 votes
+	won, err := cluster.StartElection("n1")
+	if err != nil || !won {
+		t.Fatalf("expected n1 to win election: won=%v err=%v", won, err)
+	}
+	if cluster.Nodes["n1"].Role != RoleLeader || cluster.Nodes["n1"].CurrentTerm != 1 {
+		t.Fatalf("unexpected n1 state: %+v", cluster.Nodes["n1"])
+	}
+
+	// 2. Network partition isolates n1; minority n1 cannot re-elect itself, while majority elects n2 in term 2
+	cluster.Isolated["n1"] = true
+	won2, err := cluster.StartElection("n2")
+	if err != nil || !won2 {
+		t.Fatalf("expected n2 to win majority election in term 2")
+	}
+	if cluster.Nodes["n2"].Role != RoleLeader || cluster.Nodes["n2"].CurrentTerm != 2 {
+		t.Fatalf("unexpected n2 state: %+v", cluster.Nodes["n2"])
+	}
+
+	// 3. Partition heals: stale leader n1 sends heartbeat (term 1) -> discovers term 2 and steps down to Follower!
+	cluster.Isolated["n1"] = false
+	cluster.BroadcastHeartbeat("n1")
+	if cluster.Nodes["n1"].Role != RoleFollower || cluster.Nodes["n1"].CurrentTerm != 2 {
+		t.Fatalf("expected stale leader n1 to step down to Follower at term 2, got %+v", cluster.Nodes["n1"])
+	}
+}
