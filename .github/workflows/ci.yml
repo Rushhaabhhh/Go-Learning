@@ -1,0 +1,29 @@
+name: Go Masterclass CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-vet:
+    name: Format, Vet & Race Tests (Tracks 01–08)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Check gofmt formatting
+        run: |
+          unformatted=$(gofmt -l 01-* 02-* 03-* 04-* 05-* 06-* 07-* 08-*)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Run go vet
+        run: go vet ./...
+      - name: Run unit & integration tests with race detector
+        run: go test -race -count=1 ./...
